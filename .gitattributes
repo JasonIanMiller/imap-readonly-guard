@@ -1,0 +1,2 @@
+# Changing the patch's line endings would change its checksum and could stop it applying
+*.patch -text
