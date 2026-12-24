@@ -1,0 +1,20 @@
+# Example settings for the patched imap-mcp server. Every value here is made up.
+#
+# Copy this file to:  %USERPROFILE%\.config\imap-readonly-guard\config.yaml
+# Then edit the copy. To keep it somewhere else, set IMAP_MCP_CONFIG to its full path.
+#
+# Don't put your password in this file. It belongs in Windows Credential Manager;
+# launcher\set-credential.ps1 stores it there.
+
+accounts:
+  - name: personal                            # short name you'll use when asking about this mailbox
+    host: imap.example.com                    # your mail provider's IMAP server
+    port: 993                                 # must be 993; the server only accepts encrypted connections
+    username: you@example.com                 # usually your full email address
+    password: $IMAP_READONLY_GUARD_PASSWORD   # leave exactly as is; the launcher fills it in
+    display_name: My mailbox                  # optional label
+
+# The launcher supplies one password, so list one account.
+
+polling:
+  interval_seconds: 300                       # how often to check for new mail, in seconds

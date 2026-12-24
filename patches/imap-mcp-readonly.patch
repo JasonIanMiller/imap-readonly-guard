@@ -1,0 +1,1241 @@
+diff --git a/src/connections/account-connection.ts b/src/connections/account-connection.ts
+index 7fac696..28e5363 100644
+--- a/src/connections/account-connection.ts
++++ b/src/connections/account-connection.ts
+@@ -2,6 +2,7 @@ import { ImapFlow } from "imapflow";
+ import { logger } from "../logger.js";
+ import type { AccountConfig } from "../config/types.js";
+ import { classifyConnectionError, humanReason } from "./error-classifier.js";
++import { applyReadOnlyGuard } from "./read-only-guard.js";
+ 
+ /**
+  * Phase 12 D-01: Four-state union — `failed` is removed entirely. Transient
+@@ -160,7 +161,8 @@ export class AccountConnection {
+       socketTimeout: 90_000, // D-13: was 300_000
+       socketOptions: { keepAlive: true, keepAliveInitialDelay: 60_000 }, // D-13: NEW
+     };
+-    return new ImapFlow(options);
++    // LOCAL PATCH: every client this server ever builds is wrapped read-only.
++    return applyReadOnlyGuard(new ImapFlow(options));
+   }
+ 
+   private wireListeners(client: ImapFlow): void {
+@@ -176,6 +178,14 @@ export class AccountConnection {
+         return;
+       }
+ 
++      // LOCAL PATCH: `suspended` is terminal. Upstream left the socket of a failed
++      // login open; it timed out ~90 s later and this handler then logged in again
++      // with the same rejected password, repeating for as long as the process lived.
++      if (this.status.kind === "suspended") {
++        logger.info(`[${this.accountId}] Connection closed (account suspended; not retrying)`);
++        return;
++      }
++
+       // D-10: synchronous race guard. Written BEFORE any await so two `close`
+       // events emitted in the same microtask batch cannot both spawn a loop.
+       if (this.reconnectInFlight) return;
+@@ -266,6 +276,7 @@ export class AccountConnection {
+             const reason = humanReason(err);
+             this.status = { kind: "suspended", reason, since: new Date() };
+             logger.error(`[${this.accountId}] Account suspended: ${reason}`);
++            this.closeFailedClient(client);
+             return;
+           }
+ 
+@@ -304,8 +315,9 @@ export class AccountConnection {
+    *     no first backoff). This is the "initial-connect fatal fast-path"
+    *     resolution to RESEARCH Open Question 2.
+    *   - Transient → enter the unbounded reconnect loop. `reconnectInFlight`
+-   *     is set BEFORE the await so a concurrent `close` event cannot spawn
+-   *     a second loop.
++   *     is held from before the first connect attempt until this method
++   *     returns, so a `close` event on the failed client cannot spawn a
++   *     second loop.
+    */
+   async connect(): Promise<void> {
+     this.status = { kind: "connecting" };
+@@ -315,6 +327,13 @@ export class AccountConnection {
+     this.wireListeners(client);
+     this.currentClient = client;
+ 
++    // LOCAL PATCH: hold the reconnect guard for the whole initial connect. When the
++    // server hangs up before login, imapflow emits `close` BEFORE connect() rejects.
++    // Upstream's `close` listener then started a reconnect loop and the catch block
++    // below started a second one: two logins, two live sessions, and one client left
++    // without listeners that crashed the process when its socket later timed out.
++    // With the guard held, the listener returns and only the catch block retries.
++    this.reconnectInFlight = true;
+     try {
+       await client.connect();
+       this.status = { kind: "connected", client };
+@@ -338,19 +357,30 @@ export class AccountConnection {
+         logger.error(
+           `[${this.accountId}] Account suspended on initial connect: ${reason}`
+         );
++        this.closeFailedClient(client);
+         return;
+       }
+ 
+-      // Transient — enter the unbounded reconnect loop. Set the race guard
+-      // so a concurrent `close` event on the failed client cannot spawn a
+-      // second loop.
+-      this.reconnectInFlight = true;
++      // Transient — enter the unbounded reconnect loop. The race guard set
++      // above is still held, so a `close` event on the failed client cannot
++      // spawn a second loop.
+       this.abortController = new AbortController();
+-      try {
+-        await this.runReconnectLoop();
+-      } finally {
+-        this.reconnectInFlight = false;
+-      }
++      await this.runReconnectLoop();
++    } finally {
++      this.reconnectInFlight = false;
++    }
++  }
++
++  /**
++   * LOCAL PATCH: close a client whose connect failed fatally, so no unauthenticated
++   * socket is left open. Call only after the status is `suspended`; the `close`
++   * listener then returns without starting a reconnect.
++   */
++  private closeFailedClient(client: ImapFlow): void {
++    try {
++      client.close();
++    } catch {
++      // Already closed.
+     }
+   }
+ 
+diff --git a/src/connections/read-only-guard.ts b/src/connections/read-only-guard.ts
+new file mode 100644
+index 0000000..13cda9d
+--- /dev/null
++++ b/src/connections/read-only-guard.ts
+@@ -0,0 +1,101 @@
++import type { ImapFlow } from "imapflow";
++
++/**
++ * LOCAL PATCH (not upstream): connection-level read-only enforcement.
++ *
++ * Makes "read-only" a property of the IMAP connection instead of a convention
++ * each call site has to follow:
++ *
++ *  1. Command allowlist. Every imapflow command handler puts its command on
++ *     the wire through `client.exec()` (imapflow 1.4.0, lib/imap-flow.js:608).
++ *     Anything not on the list below is refused before it is queued, so
++ *     SELECT, STORE, COPY, MOVE, EXPUNGE, CLOSE, APPEND, CREATE, DELETE,
++ *     RENAME, SUBSCRIBE and UNSUBSCRIBE can never be sent.
++ *  2. Verbatim-token check. imapflow writes SEQUENCE/TEXT tokens to the socket
++ *     without quoting (lib/handler/imap-compiler.js:169-173). A token that is
++ *     not a plain message set (digits, `*`, `:`, `,`) is refused, which closes
++ *     range widening and CRLF command injection through a UID argument.
++ *  3. Forced EXAMINE. Every mailbox open is rewritten to `readOnly: true`.
++ *
++ * Fails closed: if imapflow's internals ever change shape, construction throws.
++ */
++
++const ALLOWED_COMMANDS: ReadonlySet<string> = new Set([
++  "CAPABILITY",
++  "ID",
++  "AUTHENTICATE",
++  "LOGIN",
++  "NAMESPACE",
++  "COMPRESS",
++  "ENABLE",
++  "LIST",
++  "XLIST",
++  "LSUB",
++  "STATUS",
++  "EXAMINE",
++  "SEARCH",
++  "UID SEARCH",
++  "FETCH",
++  "UID FETCH",
++  "IDLE",
++  "NOOP",
++  "LOGOUT",
++]);
++
++// IMAP sequence-set: 1  |  1:5  |  1,3,7:*  |  *
++const SEQUENCE_SET = /^(?:\d+|\*)(?::(?:\d+|\*))?(?:,(?:\d+|\*)(?::(?:\d+|\*))?)*$/;
++
++type ExecFn = (command: string, attributes?: unknown, options?: unknown) => Promise<unknown>;
++
++/** True if any SEQUENCE/TEXT token (at any depth) is not a plain message set. */
++export function hasUnsafeToken(node: unknown): boolean {
++  if (Array.isArray(node)) return node.some(hasUnsafeToken);
++  if (!node || typeof node !== "object") return false;
++  const { type, value, section } = node as { type?: unknown; value?: unknown; section?: unknown };
++  const kind = typeof type === "string" ? type.toUpperCase() : "";
++  if ((kind === "SEQUENCE" || kind === "TEXT") && !SEQUENCE_SET.test(String(value))) return true;
++  return Array.isArray(section) ? section.some(hasUnsafeToken) : false;
++}
++
++export class ReadOnlyGuardError extends Error {
++  readonly code = "EReadOnlyGuard";
++  constructor(detail: string) {
++    super(`read-only guard: refused IMAP command ${detail}`);
++    this.name = "ReadOnlyGuardError";
++  }
++}
++
++export function applyReadOnlyGuard(client: ImapFlow): ImapFlow {
++  // `exec` is a real method on the instance but is absent from imapflow's typings.
++  const internals = client as unknown as { exec?: ExecFn };
++  if (
++    typeof internals.exec !== "function" ||
++    typeof client.getMailboxLock !== "function" ||
++    typeof client.mailboxOpen !== "function"
++  ) {
++    throw new Error("read-only guard: unsupported imapflow version (expected exec/getMailboxLock)");
++  }
++
++  const exec = internals.exec.bind(client);
++  internals.exec = (command, attributes, options) => {
++    const verb = String(command).trim().toUpperCase();
++    const allowed = ALLOWED_COMMANDS.has(verb);
++    if (!allowed || hasUnsafeToken(attributes)) {
++      // Never echo attribute values: they may be attacker-controlled.
++      const rejected = Promise.reject(
++        new ReadOnlyGuardError(allowed ? `${verb} (unsafe message-set argument)` : verb)
++      );
++      rejected.catch(() => {}); // same unhandled-rejection discipline as imapflow's own exec()
++      return rejected;
++    }
++    return exec(command, attributes, options);
++  };
++
++  const getMailboxLock = client.getMailboxLock.bind(client);
++  client.getMailboxLock = (path, options) => getMailboxLock(path, { ...options, readOnly: true });
++
++  const mailboxOpen = client.mailboxOpen.bind(client);
++  client.mailboxOpen = (path, options) => mailboxOpen(path, { ...options, readOnly: true });
++
++  return client;
++}
+diff --git a/src/index.ts b/src/index.ts
+index 0de2c0c..c9bb6d7 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -10,11 +10,10 @@ import { READ_MESSAGE_TOOL, handleReadMessage } from "./tools/read-message.js";
+ import { READ_MESSAGES_TOOL, handleReadMessages } from "./tools/read-messages.js";
+ import { SEARCH_MESSAGES_TOOL, handleSearchMessages } from "./tools/search-messages.js";
+ import { DOWNLOAD_ATTACHMENT_TOOL, handleDownloadAttachment } from "./tools/download-attachment.js";
+-import { FLAG_MESSAGE_TOOL, handleFlagMessage } from "./tools/flag-message.js";
+-import { UNFLAG_MESSAGE_TOOL, handleUnflagMessage } from "./tools/unflag-message.js";
+ import { Poller } from "./polling/poller.js";
+ import { GET_NEW_MAIL_TOOL, handleGetNewMail } from "./tools/get-new-mail.js";
+ import { installUnhandledRejectionHandler } from "./process-handlers.js";
++import { validateToolArgs } from "./tools/validate-args.js";
+ 
+ const TOOLS = [
+   LIST_ACCOUNTS_TOOL,
+@@ -24,8 +23,6 @@ const TOOLS = [
+   READ_MESSAGES_TOOL,
+   SEARCH_MESSAGES_TOOL,
+   DOWNLOAD_ATTACHMENT_TOOL,
+-  FLAG_MESSAGE_TOOL,
+-  UNFLAG_MESSAGE_TOOL,
+   GET_NEW_MAIL_TOOL,
+ ];
+ 
+@@ -41,19 +38,26 @@ async function main(): Promise<void> {
+   const config = await loadConfig();
+ 
+   const manager = new ConnectionManager(config);
+-  await manager.connectAll();
+-
++  // LOCAL PATCH: connecting and starting the poller moved to the end of main(); see there.
+   const poller = new Poller(manager, config.polling?.interval_seconds ?? 300);
+-  poller.start(); // first poll fires immediately; subsequent polls on interval
+ 
++  let shuttingDown = false;
+   const shutdown = (): void => {
++    if (shuttingDown) return;
++    shuttingDown = true;
+     poller.stop(); // must stop BEFORE closeAll — prevents setTimeout re-entry during shutdown
++    // LOCAL PATCH: hard deadline so a stalled LOGOUT can never keep the process alive.
++    globalThis.setTimeout(() => process.exit(0), 5_000).unref();
+     void manager.closeAll().then(() => {
+       process.exit(0);
+     });
+   };
+   process.on("SIGTERM", shutdown);
+   process.on("SIGINT", shutdown);
++  // LOCAL PATCH: the MCP client closing stdin means it is gone. Without this the
++  // process would stay logged in and keep polling the mailbox with nobody attached.
++  process.stdin.once("end", shutdown);
++  process.stdin.once("close", shutdown);
+ 
+   const server = new Server(
+     { name: "imap-mcp", version: "0.1.0" },
+@@ -67,6 +71,14 @@ async function main(): Promise<void> {
+     const params = (args ?? {}) as Record<string, unknown>;
+     // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     type AnyToolResult = any;
++    // LOCAL PATCH: reject malformed arguments before any handler touches IMAP.
++    const invalid = validateToolArgs(name, params);
++    if (invalid !== null) {
++      return {
++        isError: true,
++        content: [{ type: "text", text: `Error: ${invalid}` }],
++      } as AnyToolResult;
++    }
+     switch (name) {
+       case "list_accounts":
+         return handleListAccounts(manager) as AnyToolResult;
+@@ -103,18 +115,6 @@ async function main(): Promise<void> {
+           params as unknown as Parameters<typeof handleDownloadAttachment>[0],
+           manager
+         ) as AnyToolResult;
+-      case "flag_message":
+-        return handleFlagMessage(
+-          params as unknown as Parameters<typeof handleFlagMessage>[0],
+-          manager,
+-          poller
+-        ) as AnyToolResult;
+-      case "unflag_message":
+-        return handleUnflagMessage(
+-          params as unknown as Parameters<typeof handleUnflagMessage>[0],
+-          manager,
+-          poller
+-        ) as AnyToolResult;
+       case "get_new_mail":
+         return handleGetNewMail(
+           params as unknown as Parameters<typeof handleGetNewMail>[0],
+@@ -131,6 +131,15 @@ async function main(): Promise<void> {
+   const transport = new StdioServerTransport();
+   await server.connect(transport);
+   // Successful startup is intentionally silent.
++
++  // LOCAL PATCH: connect in the background, after the MCP transport is up. Upstream
++  // awaited connectAll() first, so while the mail host was unreachable the server never
++  // answered a request and never noticed stdin closing. Until the login completes, tools
++  // report the account as connecting or reconnecting.
++  void manager.connectAll().then(() => {
++    // first poll fires immediately; subsequent polls on interval
++    if (!shuttingDown) poller.start();
++  });
+ }
+ 
+ main().catch((err: unknown) => {
+diff --git a/src/tools/flag-message.ts b/src/tools/flag-message.ts
+deleted file mode 100644
+index 0b8cffb..0000000
+--- a/src/tools/flag-message.ts
++++ /dev/null
+@@ -1,71 +0,0 @@
+-import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+-import type { ConnectionManager } from "../connections/index.js";
+-import type { Poller } from "../polling/poller.js";
+-import type { ToolResult } from "../types.js";
+-import { logger } from "../logger.js";
+-
+-export const FLAG_MESSAGE_TOOL: Tool = {
+-  name: "flag_message",
+-  description: "Set a custom IMAP keyword on a message to mark it as processed.",
+-  inputSchema: {
+-    type: "object",
+-    properties: {
+-      account: { type: "string", description: "Account name from config" },
+-      uid: { type: "number", description: "IMAP UID of the message" },
+-      keyword: { type: "string", description: "Custom keyword to set (e.g. ClaudeProcessed)" },
+-      folder: { type: "string", description: "Mailbox folder (default: INBOX)" },
+-    },
+-    required: ["account", "uid", "keyword"],
+-  },
+-};
+-
+-interface FlagMessageArgs {
+-  account: string;
+-  uid: number;
+-  keyword: string;
+-  folder?: string;
+-}
+-
+-export async function handleFlagMessage(
+-  args: FlagMessageArgs,
+-  manager: ConnectionManager,
+-  poller?: Poller
+-): Promise<ToolResult> {
+-  const { account, uid, keyword, folder = "INBOX" } = args;
+-
+-  const clientOrError = manager.getClient(account);
+-  if ("error" in clientOrError) {
+-    return { content: [{ type: "text", text: `Error: ${clientOrError.error}` }], isError: true };
+-  }
+-  const client = clientOrError;
+-
+-  const lock = await client.getMailboxLock(folder);
+-  try {
+-    // KFLAG-04: warn if server does not support custom keywords
+-    if (client.mailbox && !client.mailbox.permanentFlags?.has("\\*")) {
+-      logger.warn(
+-        `[${account}] Server does not support custom IMAP keywords (PERMANENTFLAGS lacks \\*) — ClaudeProcessed flag may not persist`
+-      );
+-    }
+-    // KFLAG-01: set the keyword via additive STORE +FLAGS
+-    await client.messageFlagsAdd([uid], [keyword], { uid: true });
+-    poller?.updateKeyword(account, uid, keyword);
+-    return {
+-      content: [{ type: "text", text: JSON.stringify({ success: true, account, uid, keyword }) }],
+-      isError: false,
+-    };
+-  } catch (err) {
+-    const message = err instanceof Error ? err.message : String(err);
+-    return {
+-      content: [
+-        {
+-          type: "text",
+-          text: `Error flagging message ${uid} on ${account} with keyword ${keyword}: ${message}`,
+-        },
+-      ],
+-      isError: true,
+-    };
+-  } finally {
+-    lock.release();
+-  }
+-}
+diff --git a/src/tools/unflag-message.ts b/src/tools/unflag-message.ts
+deleted file mode 100644
+index 5c792ab..0000000
+--- a/src/tools/unflag-message.ts
++++ /dev/null
+@@ -1,71 +0,0 @@
+-import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+-import type { ConnectionManager } from "../connections/index.js";
+-import type { Poller } from "../polling/poller.js";
+-import type { ToolResult } from "../types.js";
+-import { logger } from "../logger.js";
+-
+-export const UNFLAG_MESSAGE_TOOL: Tool = {
+-  name: "unflag_message",
+-  description: "Remove a custom IMAP keyword from a message.",
+-  inputSchema: {
+-    type: "object",
+-    properties: {
+-      account: { type: "string", description: "Account name from config" },
+-      uid: { type: "number", description: "IMAP UID of the message" },
+-      keyword: { type: "string", description: "Custom keyword to remove (e.g. ClaudeProcessed)" },
+-      folder: { type: "string", description: "Mailbox folder (default: INBOX)" },
+-    },
+-    required: ["account", "uid", "keyword"],
+-  },
+-};
+-
+-interface UnflagMessageArgs {
+-  account: string;
+-  uid: number;
+-  keyword: string;
+-  folder?: string;
+-}
+-
+-export async function handleUnflagMessage(
+-  args: UnflagMessageArgs,
+-  manager: ConnectionManager,
+-  poller?: Poller
+-): Promise<ToolResult> {
+-  const { account, uid, keyword, folder = "INBOX" } = args;
+-
+-  const clientOrError = manager.getClient(account);
+-  if ("error" in clientOrError) {
+-    return { content: [{ type: "text", text: `Error: ${clientOrError.error}` }], isError: true };
+-  }
+-  const client = clientOrError;
+-
+-  const lock = await client.getMailboxLock(folder);
+-  try {
+-    // KFLAG-04: warn if server does not support custom keywords
+-    if (client.mailbox && !client.mailbox.permanentFlags?.has("\\*")) {
+-      logger.warn(
+-        `[${account}] Server does not support custom IMAP keywords (PERMANENTFLAGS lacks \\*) — ClaudeProcessed flag may not persist`
+-      );
+-    }
+-    // Remove the keyword via STORE -FLAGS
+-    await client.messageFlagsRemove([uid], [keyword], { uid: true });
+-    poller?.removeKeyword(account, uid, keyword);
+-    return {
+-      content: [{ type: "text", text: JSON.stringify({ success: true, account, uid, keyword }) }],
+-      isError: false,
+-    };
+-  } catch (err) {
+-    const message = err instanceof Error ? err.message : String(err);
+-    return {
+-      content: [
+-        {
+-          type: "text",
+-          text: `Error unflagging message ${uid} on ${account} with keyword ${keyword}: ${message}`,
+-        },
+-      ],
+-      isError: true,
+-    };
+-  } finally {
+-    lock.release();
+-  }
+-}
+diff --git a/src/tools/validate-args.ts b/src/tools/validate-args.ts
+new file mode 100644
+index 0000000..ed915db
+--- /dev/null
++++ b/src/tools/validate-args.ts
+@@ -0,0 +1,51 @@
++/**
++ * LOCAL PATCH (not upstream): runtime validation of tool arguments.
++ *
++ * Neither the MCP SDK nor this server checks tool arguments against the
++ * declared inputSchema, and imapflow writes UID sets to the socket verbatim.
++ * A string where a number is expected (e.g. uid "1:*", or a value containing
++ * CRLF) would widen the request or inject extra IMAP commands. Everything is
++ * therefore type-checked here before any handler runs.
++ *
++ * Returns an error message, or null when the arguments are acceptable.
++ */
++
++const UID_TOOLS: ReadonlySet<string> = new Set(["read_message", "download_attachment"]);
++const STRING_ARGS = ["account", "folder", "part_id", "filename"] as const;
++const PART_ID = /^[0-9]+(?:\.[0-9]+)*$/;
++// eslint-disable-next-line no-control-regex
++const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
++const MAX_UID = 0xffffffff; // IMAP UIDs are unsigned 32-bit
++
++function isUid(value: unknown): boolean {
++  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= MAX_UID;
++}
++
++export function validateToolArgs(tool: string, params: Record<string, unknown>): string | null {
++  if (UID_TOOLS.has(tool) || "uid" in params) {
++    if (!isUid(params.uid)) return "uid must be a positive integer";
++  }
++  if (tool === "read_messages" || "uids" in params) {
++    if (!Array.isArray(params.uids) || !params.uids.every(isUid)) {
++      return "uids must be an array of positive integers";
++    }
++  }
++  for (const key of STRING_ARGS) {
++    if (key in params && typeof params[key] !== "string") return `${key} must be a string`;
++  }
++  if (typeof params.part_id === "string" && !PART_ID.test(params.part_id)) {
++    return "part_id must be a MIME part number such as 2 or 1.2";
++  }
++  for (const [key, value] of Object.entries(params)) {
++    const strings =
++      typeof value === "string"
++        ? [value]
++        : Array.isArray(value)
++          ? value.filter((v): v is string => typeof v === "string")
++          : [];
++    if (strings.some((s) => CONTROL_CHARS.test(s))) {
++      return `${key} must not contain control characters`;
++    }
++  }
++  return null;
++}
+diff --git a/tests/connections/account-connection.test.ts b/tests/connections/account-connection.test.ts
+index 3728025..77f0b58 100644
+--- a/tests/connections/account-connection.test.ts
++++ b/tests/connections/account-connection.test.ts
+@@ -19,6 +19,12 @@ async function flushMicrotasks(times = 5): Promise<void> {
+   }
+ }
+ 
++// LOCAL PATCH: these tests use a bare ImapFlow mock with no exec()/getMailboxLock(),
++// so the read-only guard is stubbed out here. It has its own test file.
++vi.mock("../../src/connections/read-only-guard.js", () => ({
++  applyReadOnlyGuard: <T>(client: T): T => client,
++}));
++
+ vi.mock("imapflow", () => {
+   // Must use function (not arrow) so it works with `new`
+   const MockImapFlow = vi.fn(function () {
+@@ -313,6 +319,165 @@ describe("AccountConnection state machine", () => {
+     expect(MockImapFlow.mock.calls.length).toBe(1);
+   }, 30_000);
+ 
++  // LOCAL PATCH: regression test for the repeated-login bug. imapflow leaves the socket
++  // of a rejected login open; when it later closes, a suspended account must stay
++  // suspended and must not build a new client (which would log in again).
++  it("suspended account closes the failed client and does not reconnect when its socket closes", async () => {
++    const { ImapFlow } = await import("imapflow");
++    const MockImapFlow = vi.mocked(ImapFlow);
++
++    let failedClient: ReturnType<typeof makeMockClient> | null = null;
++    MockImapFlow.mockImplementation(function () {
++      failedClient = makeMockClient({
++        connect: () =>
++          Promise.reject(
++            Object.assign(new Error("auth failed"), {
++              serverResponseCode: "AUTHENTICATIONFAILED",
++            })
++          ),
++        usable: false,
++      });
++      return failedClient;
++    });
++
++    const conn = new AccountConnection("test-account", makeAccountConfig());
++    await conn.connect();
++    expect(conn.getStatus().kind).toBe("suspended");
++    expect(failedClient!.close).toHaveBeenCalledTimes(1);
++
++    // The socket of the failed login closes later (timeout or server hang-up).
++    failedClient!.emit("close");
++    await vi.advanceTimersByTimeAsync(10 * 60_000);
++    await flushMicrotasks(20);
++
++    expect(conn.getStatus().kind).toBe("suspended");
++    expect(MockImapFlow.mock.calls.length).toBe(1);
++  }, 30_000);
++
++  // LOCAL PATCH: regression test for the double-login race. When the server hangs up
++  // before login, imapflow emits `close` and only then rejects connect(). Exactly one
++  // retry must follow (one new client), not one from the listener plus one from connect().
++  it("close emitted before the initial connect() rejects starts exactly one reconnect", async () => {
++    const { ImapFlow } = await import("imapflow");
++    const MockImapFlow = vi.mocked(ImapFlow);
++
++    const clients: ReturnType<typeof makeMockClient>[] = [];
++    MockImapFlow.mockImplementation(function () {
++      const isFirst = clients.length === 0;
++      const client: ReturnType<typeof makeMockClient> = makeMockClient(
++        isFirst
++          ? {
++              connect: () => {
++                // Same order and error as imapflow on a hang-up after TLS: `close`
++                // first, then the rejection.
++                client.emit("close");
++                return Promise.reject(
++                  Object.assign(new Error("Unexpected close"), { code: "ClosedAfterConnectTLS" })
++                );
++              },
++              usable: false,
++            }
++          : {}
++      );
++      clients.push(client);
++      return client;
++    });
++
++    const conn = new AccountConnection("test-account", makeAccountConfig());
++    const connectPromise = conn.connect();
++    await flushMicrotasks(10);
++    await vi.advanceTimersByTimeAsync(5_000);
++    await flushMicrotasks(10);
++    await connectPromise;
++
++    expect(conn.getStatus().kind).toBe("connected");
++    // One failed initial client plus exactly one retry.
++    expect(MockImapFlow.mock.calls.length).toBe(2);
++    const status = conn.getStatus();
++    if (status.kind !== "connected") return;
++    expect(status.client).toBe(clients[1]);
++
++    // The guard is released afterwards: a later drop still reconnects, once.
++    clients[1].emit("close");
++    await flushMicrotasks(10);
++    await vi.advanceTimersByTimeAsync(5_000);
++    await flushMicrotasks(10);
++    expect(conn.getStatus().kind).toBe("connected");
++    expect(MockImapFlow.mock.calls.length).toBe(3);
++  }, 30_000);
++
++  // LOCAL PATCH: the same hang-up with a password the server then rejects must cost
++  // exactly one login attempt (one retry client), end suspended, and close that client.
++  it("close before the initial connect() rejects, then a rejected login: one retry, suspended", async () => {
++    const { ImapFlow } = await import("imapflow");
++    const MockImapFlow = vi.mocked(ImapFlow);
++
++    const clients: ReturnType<typeof makeMockClient>[] = [];
++    MockImapFlow.mockImplementation(function () {
++      const isFirst = clients.length === 0;
++      const client: ReturnType<typeof makeMockClient> = makeMockClient({
++        connect: () => {
++          if (isFirst) {
++            client.emit("close");
++            return Promise.reject(
++              Object.assign(new Error("Unexpected close"), { code: "ClosedAfterConnectTLS" })
++            );
++          }
++          return Promise.reject(
++            Object.assign(new Error("auth failed"), {
++              serverResponseCode: "AUTHENTICATIONFAILED",
++            })
++          );
++        },
++        usable: false,
++      });
++      clients.push(client);
++      return client;
++    });
++
++    const conn = new AccountConnection("test-account", makeAccountConfig());
++    const connectPromise = conn.connect();
++    await flushMicrotasks(10);
++    await vi.advanceTimersByTimeAsync(5_000);
++    await flushMicrotasks(10);
++    await connectPromise;
++
++    expect(conn.getStatus().kind).toBe("suspended");
++    expect(MockImapFlow.mock.calls.length).toBe(2);
++    expect(clients[1].close).toHaveBeenCalledTimes(1);
++
++    // Nothing further happens, even when the failed login's socket closes later.
++    clients[1].emit("close");
++    await vi.advanceTimersByTimeAsync(10 * 60_000);
++    await flushMicrotasks(20);
++    expect(conn.getStatus().kind).toBe("suspended");
++    expect(MockImapFlow.mock.calls.length).toBe(2);
++  }, 30_000);
++
++  // LOCAL PATCH: the guard held during the initial connect must be released when that
++  // connect succeeds, so a later drop still reconnects (once).
++  it("initial connect releases the reconnect guard on success", async () => {
++    const { ImapFlow } = await import("imapflow");
++    const MockImapFlow = vi.mocked(ImapFlow);
++    MockImapFlow.mockImplementation(function () {
++      return makeMockClient();
++    });
++
++    const conn = new AccountConnection("test-account", makeAccountConfig());
++    await conn.connect();
++    const status = conn.getStatus();
++    expect(status.kind).toBe("connected");
++    if (status.kind !== "connected") return;
++
++    status.client.emit("close");
++    await flushMicrotasks(10);
++    await vi.advanceTimersByTimeAsync(2_000);
++    await flushMicrotasks(10);
++
++    expect(conn.getStatus().kind).toBe("connected");
++    expect(MockImapFlow.mock.calls.length).toBe(2);
++  }, 30_000);
++
+   it("buildClient applies TCP keepalive: socketOptions.keepAlive true, keepAliveInitialDelay 60000, socketTimeout 90000", async () => {
+     const { ImapFlow } = await import("imapflow");
+     const MockImapFlow = vi.mocked(ImapFlow);
+diff --git a/tests/connections/connection-manager.test.ts b/tests/connections/connection-manager.test.ts
+index 23e594d..13efecb 100644
+--- a/tests/connections/connection-manager.test.ts
++++ b/tests/connections/connection-manager.test.ts
+@@ -1,6 +1,12 @@
+ import { vi, describe, it, expect, beforeEach } from "vitest";
+ import { EventEmitter } from "node:events";
+ 
++// LOCAL PATCH: these tests use a bare ImapFlow mock with no exec()/getMailboxLock(),
++// so the read-only guard is stubbed out here. It has its own test file.
++vi.mock("../../src/connections/read-only-guard.js", () => ({
++  applyReadOnlyGuard: <T>(client: T): T => client,
++}));
++
+ vi.mock("imapflow", () => {
+   // Must use regular function (not arrow) so `new ImapFlow()` works correctly.
+   const MockImapFlow = vi.fn(function () {
+diff --git a/tests/connections/read-only-guard.test.ts b/tests/connections/read-only-guard.test.ts
+new file mode 100644
+index 0000000..8939ba1
+--- /dev/null
++++ b/tests/connections/read-only-guard.test.ts
+@@ -0,0 +1,123 @@
++import { describe, it, expect, vi } from "vitest";
++import type { ImapFlow } from "imapflow";
++import { applyReadOnlyGuard, hasUnsafeToken } from "../../src/connections/read-only-guard.js";
++
++function fakeClient() {
++  const exec = vi.fn().mockResolvedValue({ ok: true });
++  const getMailboxLock = vi.fn().mockResolvedValue({ release: () => {} });
++  const mailboxOpen = vi.fn().mockResolvedValue({});
++  const client = { exec, getMailboxLock, mailboxOpen } as unknown as ImapFlow;
++  return { client, exec, getMailboxLock, mailboxOpen };
++}
++
++type Exec = (command: string, attributes?: unknown, options?: unknown) => Promise<unknown>;
++const execOf = (client: ImapFlow): Exec => (client as unknown as { exec: Exec }).exec;
++
++describe("applyReadOnlyGuard", () => {
++  it.each([
++    "SELECT",
++    "STORE",
++    "UID STORE",
++    "COPY",
++    "UID COPY",
++    "MOVE",
++    "UID MOVE",
++    "EXPUNGE",
++    "UID EXPUNGE",
++    "CLOSE",
++    "APPEND",
++    "CREATE",
++    "DELETE",
++    "RENAME",
++    "SUBSCRIBE",
++    "UNSUBSCRIBE",
++    "STARTTLS",
++    "SETMETADATA",
++    "store",
++  ])("refuses %s without touching the wire", async (verb) => {
++    const { client, exec } = fakeClient();
++    applyReadOnlyGuard(client);
++    await expect(execOf(client)(verb, [])).rejects.toMatchObject({ code: "EReadOnlyGuard" });
++    expect(exec).not.toHaveBeenCalled();
++  });
++
++  it.each(["EXAMINE", "UID FETCH", "UID SEARCH", "LIST", "STATUS", "IDLE", "NOOP", "LOGOUT"])(
++    "passes %s through",
++    async (verb) => {
++      const { client, exec } = fakeClient();
++      applyReadOnlyGuard(client);
++      await expect(execOf(client)(verb, false, { a: 1 })).resolves.toEqual({ ok: true });
++      expect(exec).toHaveBeenCalledWith(verb, false, { a: 1 });
++    }
++  );
++
++  it.each(["42", "1:*", "1,3,7:9", "*"])("accepts message set %s", async (value) => {
++    const { client, exec } = fakeClient();
++    applyReadOnlyGuard(client);
++    await execOf(client)("UID FETCH", [
++      { type: "SEQUENCE", value },
++      { type: "ATOM", value: "UID" },
++    ]);
++    expect(exec).toHaveBeenCalledTimes(1);
++  });
++
++  it.each(["1\r\nA1 UID STORE 1 +FLAGS (\\Deleted)", "1 (BODY[])", "undefined", "", "1;2", "NaN"])(
++    "refuses unsafe message set %j",
++    async (value) => {
++      const { client, exec } = fakeClient();
++      applyReadOnlyGuard(client);
++      await expect(
++        execOf(client)("UID FETCH", [{ type: "SEQUENCE", value }])
++      ).rejects.toMatchObject({ code: "EReadOnlyGuard" });
++      expect(exec).not.toHaveBeenCalled();
++    }
++  );
++
++  it("does not echo the offending value in the error", async () => {
++    const { client } = fakeClient();
++    applyReadOnlyGuard(client);
++    const err = await execOf(client)("UID FETCH", [
++      { type: "SEQUENCE", value: "1\r\nSECRET" },
++    ]).catch((e: Error) => e);
++    expect((err as Error).message).not.toContain("SECRET");
++  });
++
++  it("forces readOnly on getMailboxLock and mailboxOpen", async () => {
++    const { client, getMailboxLock, mailboxOpen } = fakeClient();
++    applyReadOnlyGuard(client);
++    await client.getMailboxLock("INBOX");
++    await client.getMailboxLock("INBOX", { readOnly: false });
++    await client.mailboxOpen("INBOX", { readOnly: false });
++    expect(getMailboxLock).toHaveBeenNthCalledWith(1, "INBOX", { readOnly: true });
++    expect(getMailboxLock).toHaveBeenNthCalledWith(2, "INBOX", { readOnly: true });
++    expect(mailboxOpen).toHaveBeenCalledWith("INBOX", { readOnly: true });
++  });
++
++  it("fails closed when imapflow internals are missing", () => {
++    expect(() => applyReadOnlyGuard({} as unknown as ImapFlow)).toThrow(/unsupported imapflow/);
++  });
++});
++
++describe("hasUnsafeToken", () => {
++  it("finds unsafe tokens nested in lists and sections", () => {
++    expect(hasUnsafeToken([[{ type: "sequence", value: "1 2" }]])).toBe(true);
++    expect(
++      hasUnsafeToken([
++        { type: "ATOM", value: "BODY.PEEK", section: [{ type: "TEXT", value: "x\r\ny" }] },
++      ])
++    ).toBe(true);
++  });
++
++  it("ignores quoted/atom/literal tokens, which imapflow escapes itself", () => {
++    expect(
++      hasUnsafeToken([
++        "plain string\r\n",
++        7,
++        null,
++        Buffer.from("x"),
++        { type: "ATOM", value: "a\r\nb" },
++        { type: "STRING", value: "a\r\nb" },
++      ])
++    ).toBe(false);
++  });
++});
+diff --git a/tests/tools/flag-message.test.ts b/tests/tools/flag-message.test.ts
+deleted file mode 100644
+index 144498b..0000000
+--- a/tests/tools/flag-message.test.ts
++++ /dev/null
+@@ -1,142 +0,0 @@
+-import { describe, it, expect, vi, beforeEach } from "vitest";
+-import { handleFlagMessage } from "../../src/tools/flag-message.js";
+-import type { ConnectionManager } from "../../src/connections/index.js";
+-import type { ImapFlow } from "imapflow";
+-import { logger } from "../../src/logger.js";
+-
+-/** Build a minimal mock ImapFlow client for flag_message tests */
+-function makeMockClient(overrides: Partial<Record<string, unknown>> = {}): ImapFlow {
+-  const mockLock = { release: vi.fn() };
+-  const mockGetMailboxLock = vi.fn().mockResolvedValue(mockLock);
+-  const mockMessageFlagsAdd = vi.fn().mockResolvedValue(true);
+-
+-  return {
+-    getMailboxLock: mockGetMailboxLock,
+-    messageFlagsAdd: mockMessageFlagsAdd,
+-    mailbox: {
+-      permanentFlags: new Set(["\\Seen", "\\Flagged", "\\*"]),
+-    },
+-    ...overrides,
+-  } as unknown as ImapFlow;
+-}
+-
+-/** Build a mock ConnectionManager that returns the given client */
+-function makeManager(client: ImapFlow): ConnectionManager {
+-  return {
+-    getClient: vi.fn().mockReturnValue(client),
+-    getAccountIds: vi.fn().mockReturnValue([]),
+-  } as unknown as ConnectionManager;
+-}
+-
+-/** Build a mock ConnectionManager that returns an error */
+-function makeErrorManager(message = "no such account"): ConnectionManager {
+-  return {
+-    getClient: vi.fn().mockReturnValue({ error: message }),
+-    getAccountIds: vi.fn().mockReturnValue([]),
+-  } as unknown as ConnectionManager;
+-}
+-
+-describe("handleFlagMessage", () => {
+-  it("calls messageFlagsAdd with correct args and returns success", async () => {
+-    const client = makeMockClient();
+-    const manager = makeManager(client);
+-
+-    const result = await handleFlagMessage(
+-      { account: "test", uid: 42, keyword: "ClaudeProcessed" },
+-      manager
+-    );
+-
+-    expect(client.messageFlagsAdd).toHaveBeenCalledWith([42], ["ClaudeProcessed"], { uid: true });
+-    expect(result.isError).toBe(false);
+-    expect(result.content[0].text).toContain('"success":true');
+-  });
+-
+-  it("returns isError true when getClient returns error", async () => {
+-    const manager = makeErrorManager("no such account");
+-
+-    const result = await handleFlagMessage(
+-      { account: "missing", uid: 1, keyword: "ClaudeProcessed" },
+-      manager
+-    );
+-
+-    expect(result.isError).toBe(true);
+-    expect(result.content[0].text).toContain("no such account");
+-  });
+-
+-  it("returns isError true when messageFlagsAdd throws", async () => {
+-    const client = makeMockClient({
+-      messageFlagsAdd: vi.fn().mockRejectedValue(new Error("STORE failed")),
+-    });
+-    const manager = makeManager(client);
+-
+-    const result = await handleFlagMessage(
+-      { account: "test", uid: 42, keyword: "ClaudeProcessed" },
+-      manager
+-    );
+-
+-    expect(result.isError).toBe(true);
+-    expect(result.content[0].text).toContain("STORE failed");
+-    expect(result.content[0].text).toContain("42");
+-    expect(result.content[0].text).toContain("test");
+-    expect(result.content[0].text).toContain("ClaudeProcessed");
+-  });
+-
+-  it("uses custom folder when provided", async () => {
+-    const client = makeMockClient();
+-    const manager = makeManager(client);
+-
+-    await handleFlagMessage(
+-      { account: "test", uid: 1, keyword: "Processed", folder: "Sent" },
+-      manager
+-    );
+-
+-    expect(client.getMailboxLock).toHaveBeenCalledWith("Sent");
+-  });
+-
+-  it("defaults folder to INBOX", async () => {
+-    const client = makeMockClient();
+-    const manager = makeManager(client);
+-
+-    await handleFlagMessage({ account: "test", uid: 1, keyword: "Processed" }, manager);
+-
+-    expect(client.getMailboxLock).toHaveBeenCalledWith("INBOX");
+-  });
+-});
+-
+-describe("PERMANENTFLAGS warning (KFLAG-04)", () => {
+-  beforeEach(() => {
+-    vi.restoreAllMocks();
+-  });
+-
+-  it("logs warning when permanentFlags lacks \\*", async () => {
+-    const client = makeMockClient({
+-      mailbox: {
+-        permanentFlags: new Set(["\\Seen", "\\Flagged"]),
+-      },
+-    });
+-    const manager = makeManager(client);
+-    const warnSpy = vi.spyOn(logger, "warn");
+-
+-    const result = await handleFlagMessage(
+-      { account: "test", uid: 42, keyword: "ClaudeProcessed" },
+-      manager
+-    );
+-
+-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("PERMANENTFLAGS lacks"));
+-    expect(result.isError).toBe(false);
+-  });
+-
+-  it("does not log warning when permanentFlags includes \\*", async () => {
+-    const client = makeMockClient({
+-      mailbox: {
+-        permanentFlags: new Set(["\\Seen", "\\*"]),
+-      },
+-    });
+-    const manager = makeManager(client);
+-    const warnSpy = vi.spyOn(logger, "warn");
+-
+-    await handleFlagMessage({ account: "test", uid: 42, keyword: "ClaudeProcessed" }, manager);
+-
+-    expect(warnSpy).not.toHaveBeenCalled();
+-  });
+-});
+diff --git a/tests/tools/unflag-message.test.ts b/tests/tools/unflag-message.test.ts
+deleted file mode 100644
+index 39396bb..0000000
+--- a/tests/tools/unflag-message.test.ts
++++ /dev/null
+@@ -1,158 +0,0 @@
+-import { describe, it, expect, vi, beforeEach } from "vitest";
+-import { handleUnflagMessage } from "../../src/tools/unflag-message.js";
+-import type { ConnectionManager } from "../../src/connections/index.js";
+-import type { ImapFlow } from "imapflow";
+-import { logger } from "../../src/logger.js";
+-
+-/** Build a minimal mock ImapFlow client for unflag_message tests */
+-function makeMockClient(overrides: Partial<Record<string, unknown>> = {}): ImapFlow {
+-  const mockLock = { release: vi.fn() };
+-  const mockGetMailboxLock = vi.fn().mockResolvedValue(mockLock);
+-  const mockMessageFlagsRemove = vi.fn().mockResolvedValue(true);
+-
+-  return {
+-    getMailboxLock: mockGetMailboxLock,
+-    messageFlagsRemove: mockMessageFlagsRemove,
+-    mailbox: {
+-      permanentFlags: new Set(["\\Seen", "\\Flagged", "\\*"]),
+-    },
+-    ...overrides,
+-  } as unknown as ImapFlow;
+-}
+-
+-/** Build a mock ConnectionManager that returns the given client */
+-function makeManager(client: ImapFlow): ConnectionManager {
+-  return {
+-    getClient: vi.fn().mockReturnValue(client),
+-    getAccountIds: vi.fn().mockReturnValue([]),
+-  } as unknown as ConnectionManager;
+-}
+-
+-/** Build a mock ConnectionManager that returns an error */
+-function makeErrorManager(message = "no such account"): ConnectionManager {
+-  return {
+-    getClient: vi.fn().mockReturnValue({ error: message }),
+-    getAccountIds: vi.fn().mockReturnValue([]),
+-  } as unknown as ConnectionManager;
+-}
+-
+-describe("handleUnflagMessage", () => {
+-  it("calls messageFlagsRemove with correct args and returns success", async () => {
+-    const client = makeMockClient();
+-    const manager = makeManager(client);
+-
+-    const result = await handleUnflagMessage(
+-      { account: "test", uid: 42, keyword: "ClaudeProcessed" },
+-      manager
+-    );
+-
+-    expect(client.messageFlagsRemove).toHaveBeenCalledWith([42], ["ClaudeProcessed"], {
+-      uid: true,
+-    });
+-    expect(result.isError).toBe(false);
+-    expect(result.content[0].text).toContain('"success":true');
+-  });
+-
+-  it("returns isError true when getClient returns error", async () => {
+-    const manager = makeErrorManager("no such account");
+-
+-    const result = await handleUnflagMessage(
+-      { account: "missing", uid: 1, keyword: "ClaudeProcessed" },
+-      manager
+-    );
+-
+-    expect(result.isError).toBe(true);
+-    expect(result.content[0].text).toContain("no such account");
+-  });
+-
+-  it("returns isError true when messageFlagsRemove throws", async () => {
+-    const client = makeMockClient({
+-      messageFlagsRemove: vi.fn().mockRejectedValue(new Error("STORE failed")),
+-    });
+-    const manager = makeManager(client);
+-
+-    const result = await handleUnflagMessage(
+-      { account: "test", uid: 42, keyword: "ClaudeProcessed" },
+-      manager
+-    );
+-
+-    expect(result.isError).toBe(true);
+-    expect(result.content[0].text).toContain("STORE failed");
+-    expect(result.content[0].text).toContain("42");
+-    expect(result.content[0].text).toContain("test");
+-    expect(result.content[0].text).toContain("ClaudeProcessed");
+-  });
+-
+-  it("uses custom folder when provided", async () => {
+-    const client = makeMockClient();
+-    const manager = makeManager(client);
+-
+-    await handleUnflagMessage(
+-      { account: "test", uid: 1, keyword: "Processed", folder: "Sent" },
+-      manager
+-    );
+-
+-    expect(client.getMailboxLock).toHaveBeenCalledWith("Sent");
+-  });
+-
+-  it("defaults folder to INBOX", async () => {
+-    const client = makeMockClient();
+-    const manager = makeManager(client);
+-
+-    await handleUnflagMessage({ account: "test", uid: 1, keyword: "Processed" }, manager);
+-
+-    expect(client.getMailboxLock).toHaveBeenCalledWith("INBOX");
+-  });
+-
+-  it("calls poller.removeKeyword after successful messageFlagsRemove", async () => {
+-    const client = makeMockClient();
+-    const manager = makeManager(client);
+-    const mockPoller = { removeKeyword: vi.fn() };
+-
+-    await handleUnflagMessage(
+-      { account: "test", uid: 42, keyword: "ClaudeProcessed" },
+-      manager,
+-      mockPoller as unknown as import("../../src/polling/poller.js").Poller
+-    );
+-
+-    expect(mockPoller.removeKeyword).toHaveBeenCalledWith("test", 42, "ClaudeProcessed");
+-  });
+-});
+-
+-describe("PERMANENTFLAGS warning (KFLAG-04)", () => {
+-  beforeEach(() => {
+-    vi.restoreAllMocks();
+-  });
+-
+-  it("logs warning when permanentFlags lacks \\*", async () => {
+-    const client = makeMockClient({
+-      mailbox: {
+-        permanentFlags: new Set(["\\Seen", "\\Flagged"]),
+-      },
+-    });
+-    const manager = makeManager(client);
+-    const warnSpy = vi.spyOn(logger, "warn");
+-
+-    const result = await handleUnflagMessage(
+-      { account: "test", uid: 42, keyword: "ClaudeProcessed" },
+-      manager
+-    );
+-
+-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("PERMANENTFLAGS lacks"));
+-    expect(result.isError).toBe(false);
+-  });
+-
+-  it("does not log warning when permanentFlags includes \\*", async () => {
+-    const client = makeMockClient({
+-      mailbox: {
+-        permanentFlags: new Set(["\\Seen", "\\*"]),
+-      },
+-    });
+-    const manager = makeManager(client);
+-    const warnSpy = vi.spyOn(logger, "warn");
+-
+-    await handleUnflagMessage({ account: "test", uid: 42, keyword: "ClaudeProcessed" }, manager);
+-
+-    expect(warnSpy).not.toHaveBeenCalled();
+-  });
+-});
+diff --git a/tests/tools/validate-args.test.ts b/tests/tools/validate-args.test.ts
+new file mode 100644
+index 0000000..61ff68b
+--- /dev/null
++++ b/tests/tools/validate-args.test.ts
+@@ -0,0 +1,59 @@
++import { describe, it, expect } from "vitest";
++import { validateToolArgs } from "../../src/tools/validate-args.js";
++
++describe("validateToolArgs", () => {
++  it("accepts well-formed arguments", () => {
++    expect(validateToolArgs("read_message", { account: "personal", uid: 42 })).toBeNull();
++    expect(validateToolArgs("read_messages", { account: "personal", uids: [1, 2, 3] })).toBeNull();
++    expect(
++      validateToolArgs("download_attachment", { account: "personal", uid: 7, part_id: "1.2" })
++    ).toBeNull();
++    expect(
++      validateToolArgs("search_messages", { subject: "invoice", exclude_keywords: ["Done"] })
++    ).toBeNull();
++    expect(validateToolArgs("list_accounts", {})).toBeNull();
++  });
++
++  it.each([
++    ["1:*"],
++    ["1\r\nA1 UID STORE 1 +FLAGS (\\Deleted)"],
++    [1.5],
++    [0],
++    [-3],
++    [Number.NaN],
++    [2 ** 32],
++    [null],
++    [[1]],
++    [undefined],
++  ])("rejects uid %j", (uid) => {
++    expect(validateToolArgs("read_message", { account: "a", uid })).toMatch(/uid must be/);
++  });
++
++  it("requires uid / uids for the tools that use them", () => {
++    expect(validateToolArgs("read_message", { account: "a" })).toMatch(/uid must be/);
++    expect(validateToolArgs("download_attachment", { account: "a" })).toMatch(/uid must be/);
++    expect(validateToolArgs("read_messages", { account: "a" })).toMatch(/uids must be/);
++  });
++
++  it("rejects non-integer members of uids", () => {
++    expect(validateToolArgs("read_messages", { uids: [1, "2"] })).toMatch(/uids must be/);
++    expect(validateToolArgs("read_messages", { uids: "1,2" })).toMatch(/uids must be/);
++  });
++
++  it("rejects wrong types and malformed part ids", () => {
++    expect(validateToolArgs("list_messages", { folder: 5 })).toMatch(/folder must be a string/);
++    expect(validateToolArgs("list_messages", { account: ["a"] })).toMatch(/account must be/);
++    expect(validateToolArgs("download_attachment", { uid: 1, part_id: "1] BODY[" })).toMatch(
++      /part_id must be/
++    );
++  });
++
++  it("rejects control characters in any string argument, including inside arrays", () => {
++    expect(validateToolArgs("list_messages", { folder: "INBOX\r\nA1 DELETE x" })).toMatch(
++      /folder must not contain control/
++    );
++    expect(validateToolArgs("search_messages", { include_keywords: ["ok", "bad\n"] })).toMatch(
++      /include_keywords must not contain control/
++    );
++  });
++});
